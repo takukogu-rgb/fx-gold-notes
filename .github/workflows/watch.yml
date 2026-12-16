@@ -1,0 +1,48 @@
+# status.json の時刻が古くなったら失敗させる → GitHub がメールで知らせる
+name: watch
+on:
+  schedule:
+    - cron: "5,20,35,50 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "true にすると必ず失敗する（メールのテスト）"
+        default: "false"
+permissions:
+  contents: read
+  actions: read
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check the last OK time
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from datetime import datetime, timedelta, timezone
+          LIMIT = timedelta(minutes=45)      # これより古ければ知らせる
+          REPEAT = timedelta(hours=6)        # 止まったままなら、次に知らせるまでの間
+          def api(path, *opt):
+              return subprocess.run(["gh", "api", path, *opt], capture_output=True, text=True, check=True).stdout
+          if os.environ.get("TEST") == "true":
+              sys.exit("TEST: this failure is a notification test")
+          repo, now = os.environ["REPO"], datetime.now(timezone.utc)
+          ok = datetime.fromisoformat(json.loads(api(f"repos/{repo}/contents/status.json", "-H", "Accept: application/vnd.github.raw"))["ok_at"])
+          age = now - ok
+          print(f"last OK {ok:%Y-%m-%d %H:%M} UTC, {age.total_seconds() / 60:.0f} min ago")
+          if age <= LIMIT:
+              sys.exit(0)
+          # 同じ停止で何通も送らない: 最後に正常だった時刻より後で、6時間以内にもう知らせていれば静かに終わる
+          runs = json.loads(api(f"repos/{repo}/actions/workflows/watch.yml/runs?status=failure&event=schedule&per_page=1"))["workflow_runs"]
+          if runs:
+              sent = datetime.fromisoformat(runs[0]["created_at"].replace("Z", "+00:00"))
+              if sent > ok and now - sent < REPEAT:
+                  print(f"already notified at {sent:%H:%M} UTC")
+                  sys.exit(0)
+          sys.exit(f"STOPPED: no OK signal for {age.total_seconds() / 60:.0f} min")
+          PY
